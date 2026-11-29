@@ -1,16 +1,27 @@
 //! Verifying an archive: every segment, every pack, every chunk and every file of every
 //! snapshot. Reports which files are affected by damage.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use archydes_format::consts::segment_type;
 use archydes_format::reader::WalkItem;
 use archydes_format::{EntryKind, Error, ReadAt, Result};
 
-use crate::reader::{Discard, Reader};
+use crate::reader::Reader;
+
+/// What [`verify_staged`] is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Every pack is decoded and every chunk compared with its ID.
+    Packs,
+    /// Every file of every snapshot is rebuilt and compared with its hash.
+    Files,
+}
 
 #[derive(Debug, Clone)]
 pub struct DamagedFile {
@@ -85,6 +96,15 @@ pub fn verify_structure<R: ReadAt + ?Sized>(src: &R) -> Result<VerifyReport> {
 
 /// `progress(done, total)` in bytes of uncompressed data; returning `false` cancels.
 pub fn verify<R: ReadAt>(reader: &Reader<R>, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<VerifyReport> {
+    verify_staged(reader, &mut |_, done, total| progress(done, total))
+}
+
+/// Like [`verify`], and says which stage `progress(stage, done, total)` belongs to. `done` counts
+/// over all stages; within large files it advances as they are read, not only at their end.
+pub fn verify_staged<R: ReadAt>(
+    reader: &Reader<R>,
+    progress: &mut dyn FnMut(Stage, u64, u64) -> bool,
+) -> Result<VerifyReport> {
     let archive = &reader.archive;
     let index = &archive.index;
     let mut report = VerifyReport {
@@ -180,7 +200,7 @@ pub fn verify<R: ReadAt>(reader: &Reader<R>, progress: &mut dyn FnMut(u64, u64) 
         let mut done = 0;
         for n in rx {
             done += n;
-            if !progress(done, total) {
+            if !progress(Stage::Packs, done, total) {
                 cancelled.store(true, Ordering::Relaxed);
             }
         }
@@ -200,14 +220,28 @@ pub fn verify<R: ReadAt>(reader: &Reader<R>, progress: &mut dyn FnMut(u64, u64) 
         report.problems.push(format!("{} chunks do not match their IDs", bad_chunks.len()));
     }
 
-    // 3. Files of every snapshot.
-    let mut done = pack_total;
+    // 3. Files of every snapshot, several at once (rebuilding a file can take much longer than
+    //    decoding its packs), in pack order so the workers share the decoded packs. A file that
+    //    appears unchanged in several snapshots (same hash, same recipe) is rebuilt once; the
+    //    result holds for every snapshot, since it is the same data read the same way.
+    struct Job<'a> {
+        seq: usize,
+        snapshot: u64,
+        entry: &'a archydes_format::Entry,
+    }
+    let mut results: Vec<(usize, u64, &archydes_format::Entry, std::result::Result<(), String>)> = Vec::new();
+    let mut jobs: Vec<Job> = Vec::new();
+    // Files equal to one rebuilt for an earlier job: (seq, snapshot, entry, seq of that job).
+    let mut copies: Vec<(usize, u64, &archydes_format::Entry, usize)> = Vec::new();
+    let mut first_of: HashMap<([u8; 32], u64), Vec<usize>> = HashMap::new();
+    let mut skipped = 0u64;
     for snap in &index.snapshots {
         let files: HashSet<&[u8]> =
             snap.entries.iter().filter(|e| e.kind == EntryKind::File).map(|e| e.path.as_slice()).collect();
         let mut entries: Vec<_> = snap.entries.iter().collect();
         entries.sort_by_key(|e| reader.first_location(e));
         for e in entries {
+            let seq = results.len() + jobs.len() + copies.len();
             let damage = reader.chunks_of(e).find_map(|c| {
                 let pack = index.chunks.pack[c as usize];
                 if bad_pack_set.contains(&pack) {
@@ -220,27 +254,118 @@ pub fn verify<R: ReadAt>(reader: &Reader<R>, progress: &mut dyn FnMut(u64, u64) 
             });
             let result = match (damage, e.kind) {
                 (Some(reason), _) => Err(reason),
-                (None, EntryKind::File) => reader.write_file(e, &mut Discard).map_err(|err| err.to_string()),
+                (None, EntryKind::File) => {
+                    let same = e.hash.and_then(|hash| {
+                        let candidates = first_of.entry((hash, e.size)).or_default();
+                        let found =
+                            candidates.iter().map(|&j| &jobs[j]).find(|j| j.entry.recipe == e.recipe).map(|j| j.seq);
+                        if found.is_none() {
+                            candidates.push(jobs.len());
+                        }
+                        found
+                    });
+                    match same {
+                        Some(original) => {
+                            skipped += e.size;
+                            copies.push((seq, snap.id, e, original));
+                        }
+                        None => jobs.push(Job { seq, snapshot: snap.id, entry: e }),
+                    }
+                    continue;
+                }
                 (None, EntryKind::Hardlink) if !files.contains(e.target.as_deref().unwrap_or_default()) => {
                     Err("hardlink to a missing original".to_string())
                 }
                 _ => Ok(()),
             };
-            match result {
-                Ok(()) if e.kind == EntryKind::File => {
-                    report.files += 1;
-                    report.bytes += e.size;
-                }
-                Ok(()) => {}
-                Err(reason) => {
-                    report.damaged_files.push(DamagedFile { snapshot: snap.id, path: e.path_nfc.clone(), reason })
-                }
-            }
-            done += e.size;
-            if !progress(done, total) {
-                return Err(Error::Cancelled);
-            }
+            skipped += e.size;
+            results.push((seq, snap.id, e, result));
         }
     }
+    jobs.sort_by_key(|j| reader.first_location(j.entry));
+    reader.plan_reads(jobs.iter().flat_map(|j| reader.data_chunks_of(j.entry)));
+
+    let done = AtomicU64::new(pack_total + skipped);
+    let next = AtomicUsize::new(0);
+    let running = AtomicUsize::new(0);
+    let rebuilt = Mutex::new(Vec::with_capacity(jobs.len()));
+    // Every worker needs about two packs at a time; more workers than the cache holds would
+    // decode packs twice.
+    let workers = threads.min(reader.cache_slots() / 2).max(1).min(jobs.len().max(1));
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            running.fetch_add(1, Ordering::Relaxed);
+            let (jobs, next, done, cancelled, rebuilt, running) = (&jobs, &next, &done, &cancelled, &rebuilt, &running);
+            s.spawn(move || {
+                let mut mine = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= jobs.len() || cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let job = &jobs[i];
+                    let mut out = Counting { done, cancelled, written: 0 };
+                    let result = reader.write_file(job.entry, &mut out).map_err(|err| err.to_string());
+                    // The rest of a file that stopped early still counts as checked.
+                    done.fetch_add(job.entry.size.saturating_sub(out.written), Ordering::Relaxed);
+                    mine.push((job.seq, job.snapshot, job.entry, result));
+                }
+                rebuilt.lock().unwrap_or_else(|e| e.into_inner()).append(&mut mine);
+                running.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+        while running.load(Ordering::Relaxed) > 0 {
+            if !progress(Stage::Files, done.load(Ordering::Relaxed).min(total), total) {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    reader.end_plan();
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    results.append(&mut rebuilt.into_inner().unwrap_or_else(|e| e.into_inner()));
+    let by_seq: HashMap<usize, std::result::Result<(), String>> =
+        results.iter().map(|(seq, _, _, result)| (*seq, result.clone())).collect();
+    for (seq, snapshot, e, original) in copies {
+        let result = by_seq.get(&original).cloned().unwrap_or_else(|| Err("not checked".to_string()));
+        results.push((seq, snapshot, e, result));
+    }
+    // Same order as reading them one by one: by snapshot, then pack order.
+    results.sort_by_key(|r| r.0);
+    for (_, snapshot, e, result) in results {
+        match result {
+            Ok(()) if e.kind == EntryKind::File => {
+                report.files += 1;
+                report.bytes += e.size;
+            }
+            Ok(()) => {}
+            Err(reason) => report.damaged_files.push(DamagedFile { snapshot, path: e.path_nfc.clone(), reason }),
+        }
+    }
+    progress(Stage::Files, total, total);
     Ok(report)
+}
+
+/// Counts what a worker rebuilds into the shared progress, and stops it when cancelled.
+struct Counting<'a> {
+    done: &'a AtomicU64,
+    cancelled: &'a AtomicBool,
+    written: u64,
+}
+
+impl Write for Counting<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::other("cancelled"));
+        }
+        self.written += buf.len() as u64;
+        self.done.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }

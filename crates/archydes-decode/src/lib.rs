@@ -15,4 +15,4 @@ pub mod verify;
 pub use archydes_format::{Error, Result};
 pub use extract::{ExtractOptions, ExtractReport, Progress, extract, extract_mapped};
 pub use reader::Reader;
-pub use verify::{VerifyReport, verify};
+pub use verify::{Stage as VerifyStage, VerifyReport, verify, verify_staged};
