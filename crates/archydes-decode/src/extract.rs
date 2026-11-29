@@ -107,6 +107,7 @@ pub fn extract_mapped<R: ReadAt>(
         snapshot.entries.iter().filter(|e| e.kind == EntryKind::File).map(|e| (e.path.as_slice(), e)).collect();
     let total: u64 = files.iter().map(|(e, _)| e.size).sum();
     files.sort_by_key(|(e, _)| reader.first_location(e));
+    reader.plan_reads(files.iter().flat_map(|(e, _)| reader.data_chunks_of(e)));
 
     let mut checked = HashSet::new();
     let mut done = 0u64;
@@ -163,6 +164,7 @@ pub fn extract_mapped<R: ReadAt>(
             Ok(())
         })();
         finished.store(true, Ordering::Relaxed);
+        reader.end_plan();
         result
     })?;
 
